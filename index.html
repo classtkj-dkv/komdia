@@ -424,7 +424,7 @@ function paint(it) {
   else if (hasResult) {
     const r = it.result, saved = Math.round((1 - r.blob.size / it.file.size) * 100);
     n.after.textContent = fmt(r.blob.size);
-    setBadge(it, it.status === 'done' ? 'good' : 'warn', it.status === 'done' ? '−' + saved + '%' : 'Di atas target');
+    setBadge(it, it.status === 'done' ? 'good' : 'warn', it.status === 'done' ? '−' + saved + '%' : (r.short ? 'Durasi kurang' : 'Di atas target'));
   }
 }
 function note(it, text) { it.n.note.textContent = text; }
@@ -484,14 +484,14 @@ async function run(kind, only) {
       else {
         it.result = r;
         const over = r.blob.size > S.target * (kind === 'vid' ? 1.03 : 1);
-        it.status = over ? 'warn' : 'done';
-        if (kind === 'vid') it.bias = Math.max(0.25, it.bias * (S.target / r.blob.size) * 0.96);
+        it.status = (over || r.short) ? 'warn' : 'done';
+        if (kind === 'vid' && !r.short) it.bias = Math.max(0.25, it.bias * (S.target / r.blob.size) * 0.96);
         paint(it);
         if (kind === 'img') {
           const resized = (r.w !== r.ow || r.h !== r.oh);
           note(it, (resized ? r.ow + '×' + r.oh + ' → ' + r.w + '×' + r.h : r.w + '×' + r.h) + ' · kualitas ' + Math.round(r.q * 100) + '%' + (over ? ' · target terlalu kecil untuk gambar ini, ini hasil terkecil yang masih terbaca' : ''));
         } else {
-          note(it, r.w + '×' + r.h + ' · ' + mmss(r.dur) + ' · ' + r.ext.toUpperCase() + (over ? ' · encoder browser meleset dari target, tekan “Coba lagi” untuk memperkecil' : ''));
+          note(it, r.w + '×' + r.h + ' · ' + mmss(r.dur) + ' · ' + r.ext.toUpperCase() + (r.short ? ' · durasi hasil hanya ' + mmss(r.short) + ' dari ' + mmss(r.dur) + ', encoder browser ini berhenti terlalu cepat. Coba browser lain.' : (over ? ' · encoder browser meleset dari target, tekan “Coba lagi” untuk memperkecil' : '')));
         }
       }
     } catch (e) {
@@ -562,22 +562,60 @@ async function processImage(it, S) {
 }
 
 /* ---------- Video ---------- */
-function pickMime() {
-  const list = ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
-  return list.find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
+function pickMimes() {
+  const ok = l => l.filter(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
+  const specific = ok(['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus']);
+  return specific.length ? specific : ok(['video/mp4', 'video/webm']);
+}
+function measureDuration(blob) {
+  return new Promise(res => {
+    const u = URL.createObjectURL(blob), v = document.createElement('video');
+    let done = false;
+    const fin = d => { if (done) return; done = true; URL.revokeObjectURL(u); v.removeAttribute('src'); res(d); };
+    v.preload = 'metadata'; v.muted = true;
+    v.onloadedmetadata = () => {
+      if (isFinite(v.duration)) return fin(v.duration);
+      v.ontimeupdate = () => { v.ontimeupdate = null; fin(isFinite(v.duration) ? v.duration : 0); };
+      try { v.currentTime = 1e101; } catch (e) { fin(0); }
+    };
+    v.onerror = () => fin(0);
+    setTimeout(() => fin(0), 6000);
+    v.src = u;
+  });
 }
 async function processVideo(it, S, ac) {
-  const file = it.file;
-  if (file.size <= S.target) return { skip: true };
+  if (it.file.size <= S.target) return { skip: true };
   if (!window.MediaRecorder || !HTMLCanvasElement.prototype.captureStream) throw new Error('Browser ini belum mendukung kompres video. Pakai Chrome, Edge, atau Firefox versi terbaru.');
-  const mime = pickMime();
-  if (!mime) throw new Error('Browser ini tidak punya encoder video yang bisa dipakai.');
+  const mimes = pickMimes();
+  if (!mimes.length) throw new Error('Browser ini tidak punya encoder video yang bisa dipakai.');
+  let lastErr = null;
+  for (let i = 0; i < mimes.length; i++) {
+    if (i > 0) note(it, 'Encoder sebelumnya berhenti di tengah jalan, mencoba format lain…');
+    try {
+      const r = await recordVideo(it, S, ac, mimes[i]);
+      const got = await measureDuration(r.blob);
+      if (got && got < r.dur * 0.95) {
+        lastErr = new Error('Durasi hasil lebih pendek dari video asli.');
+        if (i < mimes.length - 1) continue;
+        r.short = got;
+      }
+      return r;
+    } catch (e) {
+      if (e && e.cancelled) throw e;
+      lastErr = e;
+      if (!(e && e.premature)) throw e;
+    }
+  }
+  throw lastErr || new Error('Gagal merekam video.');
+}
+async function recordVideo(it, S, ac, mime) {
   const target = S.target * it.bias;
-  const url = URL.createObjectURL(file);
+  const url = URL.createObjectURL(it.file);
   const v = document.createElement('video');
   v.playsInline = true; v.preload = 'auto'; v.src = url;
-  let stream = null, srcNode = null;
+  let stream = null, srcNode = null, onVis = null;
   const cleanup = () => {
+    if (onVis) document.removeEventListener('visibilitychange', onVis);
     try { stream && stream.getTracks().forEach(t => t.stop()); } catch (e) {}
     try { srcNode && srcNode.disconnect(); } catch (e) {}
     try { v.pause(); v.removeAttribute('src'); v.load(); } catch (e) {}
@@ -589,10 +627,11 @@ async function processVideo(it, S, ac) {
     const dur = v.duration, ow = v.videoWidth, oh = v.videoHeight;
     if (!isFinite(dur) || dur <= 0 || !ow || !oh) throw new Error('Durasi atau ukuran video tidak terbaca.');
 
+    /* Bitrate dihitung dari target ukuran dan durasi. Durasi tidak pernah dipotong. */
     const totalBps = target * 8 * 0.93 / dur;
     const abps = totalBps > 400000 ? 96000 : totalBps > 160000 ? 64000 : 32000;
     const vbps = Math.max(totalBps - abps, 24000);
-    const fps = 30, even = n => Math.max(2, Math.round(n / 2) * 2);
+    const fps = vbps < 350000 ? 24 : 30, even = n => Math.max(2, Math.round(n / 2) * 2);
     let H;
     if (S.res === 'orig') H = oh;
     else if (S.res === 'auto') {
@@ -616,29 +655,38 @@ async function processVideo(it, S, ac) {
     }
     const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: vbps, audioBitsPerSecond: abps });
     const chunks = [];
-    rec.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
-    const stopped = new Promise(res => { rec.onstop = res; });
-    let cancelled = false, abort;
+    let cancelled = false, finishing = false, early = false, abort;
     const ended = new Promise(res => { v.onended = res; abort = res; });
-    it.cancel = () => { cancelled = true; abort(); };
+    rec.ondataavailable = e => { if (e.data && e.data.size) chunks.push(e.data); };
+    rec.onerror = () => { early = true; abort(); };
+    const stopped = new Promise(res => { rec.onstop = () => { if (!finishing) { early = true; abort(); } res(); }; });
+    it.cancel = () => { cancelled = true; finishing = true; abort(); };
 
     rec.start(500);
     try { await v.play(); } catch (e) { throw new Error('Browser menghalangi pemutaran video. Klik “Coba lagi”.'); }
     const loop = () => {
-      if (cancelled || v.ended) return;
+      if (cancelled || early || v.ended || v.paused) return;
       ctx.drawImage(v, 0, 0, W, H);
       if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(loop); else requestAnimationFrame(loop);
     };
     loop();
+    /* Tab disembunyikan: jeda video dan rekaman bersama, supaya tidak ada bagian yang hilang atau beku. */
+    onVis = () => {
+      if (document.hidden) { if (rec.state === 'recording') rec.pause(); v.pause(); }
+      else { if (rec.state === 'paused') rec.resume(); v.play().then(loop).catch(() => {}); }
+    };
+    document.addEventListener('visibilitychange', onVis);
     v.ontimeupdate = () => {
       it.progress(v.currentTime / dur);
       note(it, mmss(v.currentTime) + ' / ' + mmss(dur) + ' · ' + W + '×' + H);
     };
     await ended;
-    if (!cancelled) { ctx.drawImage(v, 0, 0, W, H); await new Promise(r => setTimeout(r, 350)); }
+    if (!cancelled && !early) { ctx.drawImage(v, 0, 0, W, H); await new Promise(r => setTimeout(r, 350)); }
+    finishing = true;
     if (rec.state !== 'inactive') rec.stop();
     await stopped;
     if (cancelled) { const e = new Error('Dibatalkan'); e.cancelled = true; throw e; }
+    if (early) { const e = new Error('Encoder browser berhenti sebelum video selesai.'); e.premature = true; throw e; }
     const blob = new Blob(chunks, { type: mime.split(';')[0] });
     if (!blob.size) throw new Error('Hasil rekaman kosong.');
     return { blob, w: W, h: H, dur, ext: mime.startsWith('video/mp4') ? 'mp4' : 'webm' };
