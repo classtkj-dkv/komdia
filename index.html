@@ -1,6 +1,9 @@
-<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"></head><body>
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Kompres Media</title>
-<meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap">
@@ -134,6 +137,8 @@ input[type="number"] { font-variant-numeric: tabular-nums; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 
+</head>
+<body>
 <div class="shell">
   <header>
     <h1 class="brand">
@@ -244,8 +249,18 @@ input[type="number"] { font-variant-numeric: tabular-nums; }
           </select>
           <p class="hint">Target kecil dengan video panjang butuh resolusi rendah supaya gambar tidak pecah.</p>
         </div>
+        <div class="field">
+          <label for="vid-preset">Kecepatan proses</label>
+          <select id="vid-preset">
+            <option value="veryfast" selected>Seimbang</option>
+            <option value="ultrafast">Cepat (file sedikit lebih besar)</option>
+            <option value="medium">Terbaik (paling lama)</option>
+          </select>
+          <p class="hint">Proses jalan di browser, jadi video panjang butuh waktu. Biarkan tab tetap terbuka.</p>
+        </div>
       </div>
-      <p class="hint">Video dikompres dengan merekam ulang di browser, jadi lama proses kira-kira sama dengan durasi video. Biarkan tab ini tetap terbuka dan terlihat sampai selesai.</p>
+      <p class="hint">Pakai ffmpeg asli di browser: durasi tetap utuh, bitrate dihitung dari target ukuran, resolusi diturunkan seperlunya, dan hasil dikoreksi otomatis kalau masih di atas target. Pertama kali dipakai, mesin video (sekitar 31 MB) diunduh sekali lalu disimpan di browser.</p>
+      <p class="hint" id="vid-engine" role="status" hidden></p>
       <div class="bar-actions">
         <button class="btn primary" id="vid-run" type="button" disabled>Kompres video</button>
         <button class="btn" id="vid-zip" type="button" hidden>Unduh semua (ZIP)</button>
@@ -257,7 +272,7 @@ input[type="number"] { font-variant-numeric: tabular-nums; }
   </section>
 
   <div class="foot">
-    <span>Ukuran hasil bisa meleset sedikit dari target, terutama video. Tombol “Coba lagi” memperkecil lagi dengan koreksi otomatis.</span>
+    <span>Target yang terlalu kecil untuk durasi video akan menghasilkan gambar kasar. Naikkan target atau turunkan resolusi kalau hasilnya kurang enak dilihat.</span>
   </div>
   <div class="sr" id="live" role="status" aria-live="polite"></div>
 </div>
@@ -468,7 +483,7 @@ async function run(kind, only) {
   if (!target) { announce('Isi target ukuran dulu.'); $('#' + kind + '-size').focus(); return; }
   const S = kind === 'img'
     ? { target, type: $('#img-type').value, maxDim: +$('#img-max').value }
-    : { target, res: $('#vid-res').value };
+    : { target, res: $('#vid-res').value, preset: $('#vid-preset').value };
   const queue = only ? [only] : state[kind].filter(i => i.status === 'ready');
   if (!queue.length) return;
   busy[kind] = true; updateControls(kind);
@@ -491,7 +506,7 @@ async function run(kind, only) {
           const resized = (r.w !== r.ow || r.h !== r.oh);
           note(it, (resized ? r.ow + '×' + r.oh + ' → ' + r.w + '×' + r.h : r.w + '×' + r.h) + ' · kualitas ' + Math.round(r.q * 100) + '%' + (over ? ' · target terlalu kecil untuk gambar ini, ini hasil terkecil yang masih terbaca' : ''));
         } else {
-          note(it, r.w + '×' + r.h + ' · ' + mmss(r.dur) + ' · ' + r.ext.toUpperCase() + (r.short ? ' · durasi hasil hanya ' + mmss(r.short) + ' dari ' + mmss(r.dur) + ', encoder browser ini berhenti terlalu cepat. Coba browser lain.' : (over ? ' · encoder browser meleset dari target, tekan “Coba lagi” untuk memperkecil' : '')));
+          note(it, r.w + '×' + r.h + ' · ' + mmss(r.dur) + ' · ' + r.ext.toUpperCase() + (r.info ? ' · ' + r.info : '') + (r.short ? ' · durasi hasil hanya ' + mmss(r.short) + ' dari ' + mmss(r.dur) + ', encoder browser ini berhenti terlalu cepat. Coba browser lain.' : (over ? ' · encoder browser meleset dari target, tekan “Coba lagi” untuk memperkecil' : '')));
         }
       }
     } catch (e) {
@@ -561,7 +576,193 @@ async function processImage(it, S) {
   return best;
 }
 
-/* ---------- Video ---------- */
+/* ---------- Video: ffmpeg.wasm ---------- */
+/* PURE-START */
+function parseProbe(txt) {
+  const dm = txt.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+  const dur = dm ? (+dm[1] * 3600 + +dm[2] * 60 + +dm[3]) : 0;
+  const vl = txt.split('\n').find(l => /Stream #.*Video:/.test(l)) || '';
+  const sm = vl.match(/,\s*(\d{2,5})x(\d{2,5})/);
+  let ow = sm ? +sm[1] : 0, oh = sm ? +sm[2] : 0;
+  const fm = vl.match(/([\d.]+)\s*fps/);
+  const fps = fm ? +fm[1] : 30;
+  const rm = txt.match(/rotation of (-?[\d.]+) degrees/);
+  if (rm && Math.round(Math.abs(+rm[1])) % 180 === 90) { const t = ow; ow = oh; oh = t; }
+  return { dur, ow, oh, fps };
+}
+function planVideo(target, dur, ow, oh, sfps, res, vbOverride) {
+  const totalBps = target * 8 * 0.95 / dur;
+  const abps = totalBps > 400000 ? 96000 : totalBps > 160000 ? 64000 : 32000;
+  const vbps = vbOverride || Math.max(totalBps - abps, 24000);
+  const lowfps = vbps < 350000 && sfps > 24.5;
+  const fps = lowfps ? 24 : Math.min(sfps || 30, 60);
+  const sh = Math.min(ow, oh), lg = Math.max(ow, oh);
+  const even = n => Math.max(2, Math.round(n / 2) * 2);
+  let S;
+  if (res === 'orig') S = sh;
+  else if (res === 'auto') {
+    const cands = [sh, ...[1080, 720, 480, 360, 240].filter(s => s < sh)];
+    S = cands.find(s => vbps / ((s * lg / sh) * s * fps) >= 0.06) || cands[cands.length - 1];
+  } else S = Math.min(+res, sh);
+  if (S < sh) S = even(S);
+  const scaled = S < sh;
+  const outShort = scaled ? S : sh, outLong = scaled ? even(S * lg / sh) : lg;
+  const w = ow >= oh ? outLong : outShort, hh = ow >= oh ? outShort : outLong;
+  const filter = scaled ? (ow >= oh ? 'scale=-2:' + S : 'scale=' + S + ':-2') : '';
+  return { abps, vbps, lowfps, filter, w, h: hh };
+}
+/* PURE-END */
+
+const FFV = '0.12.10';
+let ffmpeg = null, ffLoading = null;
+const engineStatus = t => { const el = $('#vid-engine'); el.hidden = !t; el.textContent = t || ''; };
+const loadScript = src => new Promise((res, rej) => {
+  const sc = document.createElement('script'); sc.src = src; sc.onload = res;
+  sc.onerror = () => rej(new Error('Gagal memuat ' + src)); document.head.append(sc);
+});
+async function fetchBlobURL(url, type, onProg) {
+  let cache = null;
+  try { cache = window.caches ? await caches.open('kompres-media-v1') : null; } catch (e) {}
+  let resp = null;
+  try { resp = cache ? await cache.match(url) : null; } catch (e) {}
+  if (!resp) {
+    const net = await fetch(url);
+    if (!net.ok) throw new Error('HTTP ' + net.status + ' saat mengunduh mesin video.');
+    if (cache) cache.put(url, net.clone()).catch(() => {});
+    resp = net;
+  }
+  const reader = resp.body.getReader(), parts = [];
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value); got += value.length;
+    if (onProg) onProg(got);
+  }
+  return URL.createObjectURL(new Blob(parts, { type }));
+}
+async function getFFmpeg() {
+  if (ffmpeg) return ffmpeg;
+  if (ffLoading) return ffLoading;
+  ffLoading = (async () => {
+    const attempts = [
+      ['https://cdn.jsdelivr.net/npm', 'esm'],
+      ['https://cdn.jsdelivr.net/npm', 'umd'],
+      ['https://unpkg.com', 'esm'],
+      ['https://unpkg.com', 'umd']
+    ];
+    let lastErr = null;
+    for (const [cdn, kind] of attempts) {
+      let ff = null;
+      try {
+        const pkg = cdn + '/@ffmpeg/ffmpeg@' + FFV + '/dist/umd';
+        const core = cdn + '/@ffmpeg/core@' + FFV + '/dist/' + kind;
+        engineStatus('Menyiapkan mesin video…');
+        if (!window.FFmpegWASM) await loadScript(pkg + '/ffmpeg.js');
+        let chunk = '814.ffmpeg.js';
+        try {
+          const t = await (await fetch(pkg + '/ffmpeg.js')).text();
+          const m = t.match(/\.p\s*\+\s*\w+\.u\((\d+)\)/);
+          if (m) chunk = m[1] + '.ffmpeg.js';
+        } catch (e) {}
+        const classWorkerURL = await fetchBlobURL(pkg + '/' + chunk, 'text/javascript');
+        const coreURL = await fetchBlobURL(core + '/ffmpeg-core.js', 'text/javascript');
+        const wasmURL = await fetchBlobURL(core + '/ffmpeg-core.wasm', 'application/wasm',
+          g => engineStatus('Mengunduh mesin video… ' + nf1.format(g / MB) + ' MB (sekali saja)'));
+        engineStatus('Memulai mesin video…');
+        ff = new window.FFmpegWASM.FFmpeg();
+        await Promise.race([
+          ff.load({ classWorkerURL, coreURL, wasmURL }),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('Mesin video tidak merespons.')), 45000))
+        ]);
+        ffmpeg = ff;
+        return ff;
+      } catch (e) {
+        lastErr = e;
+        try { ff && ff.terminate(); } catch (x) {}
+      }
+    }
+    const err = new Error('Mesin ffmpeg gagal dimuat' + (lastErr ? ': ' + lastErr.message : '.'));
+    err.engine = true;
+    throw err;
+  })();
+  try { return await ffLoading; } finally { ffLoading = null; }
+}
+
+async function processVideoFF(it, S) {
+  const ff = await getFFmpeg();
+  engineStatus('');
+  const file = it.file;
+  const ext = ((file.name.match(/\.([a-z0-9]+)$/i) || [])[1] || 'mp4').toLowerCase();
+  const inName = 'in.' + ext, outName = 'out.mp4';
+  const logs = [];
+  const onLog = ({ message }) => { logs.push(message); if (logs.length > 500) logs.shift(); };
+  let ratio = 0, total = 0, tryNo = 0, cancelled = false;
+  const onProg = ({ progress, time }) => {
+    ratio = total && time > 0 ? time / (total * 1e6) : progress;
+    it.progress(ratio);
+    note(it, Math.max(0, Math.min(100, Math.round(ratio * 100))) + '%' + (tryNo ? ' · percobaan ' + (tryNo + 1) + ': menyesuaikan ke target' : ''));
+  };
+  ff.on('log', onLog); ff.on('progress', onProg);
+  it.cancel = () => { cancelled = true; try { ff.terminate(); } catch (e) {} ffmpeg = null; };
+  try {
+    note(it, 'Membaca video…');
+    await ff.writeFile(inName, new Uint8Array(await file.arrayBuffer()));
+    logs.length = 0;
+    await ff.exec(['-hide_banner', '-i', inName]);
+    const info = parseProbe(logs.join('\n'));
+    if (!info.dur || !info.ow || !info.oh) throw new Error('ffmpeg tidak bisa membaca video ini.');
+    total = info.dur;
+    const preset = S.preset || 'veryfast';
+    let vbOverride = 0, best = null;
+    for (tryNo = 0; tryNo < 3; tryNo++) {
+      const plan = planVideo(S.target, info.dur, info.ow, info.oh, info.fps, S.res, vbOverride);
+      const args = ['-i', inName];
+      const vf = [];
+      if (plan.filter) vf.push(plan.filter);
+      if (plan.lowfps) vf.push('fps=24');
+      if (vf.length) args.push('-vf', vf.join(','));
+      args.push('-c:v', 'libx264', '-preset', preset,
+        '-b:v', Math.round(plan.vbps / 1000) + 'k', '-maxrate', Math.round(plan.vbps * 1.2 / 1000) + 'k',
+        '-bufsize', Math.round(plan.vbps * 2 / 1000) + 'k', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-b:a', Math.round(plan.abps / 1000) + 'k', '-movflags', '+faststart', outName);
+      ratio = 0; it.progress(0);
+      const code = await ff.exec(args);
+      if (code !== 0) throw new Error('ffmpeg gagal memproses video (kode ' + code + '). ' + logs.slice(-3).join(' ').slice(0, 200));
+      const data = await ff.readFile(outName);
+      const blob = new Blob([data.buffer], { type: 'video/mp4' });
+      const cand = { blob, w: plan.w, h: plan.h, dur: info.dur, ext: 'mp4', info: 'ffmpeg' + (tryNo ? ', ' + (tryNo + 1) + ' percobaan' : '') };
+      if (!best || blob.size < best.blob.size) best = cand;
+      await ff.deleteFile(outName).catch(() => {});
+      if (blob.size <= S.target) break;
+      vbOverride = Math.max(16000, plan.vbps * (S.target / blob.size) * 0.94);
+      if (plan.vbps <= 16000) break;
+    }
+    best.info = 'ffmpeg' + (tryNo > 0 && best.blob.size <= S.target ? ', ' + (tryNo + 1) + ' percobaan' : '');
+    return best;
+  } catch (e) {
+    if (cancelled) { const c = new Error('Dibatalkan'); c.cancelled = true; throw c; }
+    throw e;
+  } finally {
+    try { ff.off('log', onLog); ff.off('progress', onProg); } catch (e) {}
+    if (!cancelled) { try { await ff.deleteFile(inName); } catch (e) {} try { await ff.deleteFile(outName); } catch (e) {} }
+  }
+}
+
+async function processVideo(it, S, ac) {
+  if (it.file.size <= S.target) return { skip: true };
+  try { return await processVideoFF(it, S); }
+  catch (e) {
+    if (!(e && e.engine)) throw e;
+    engineStatus('');
+    note(it, 'Mesin ffmpeg gagal dimuat, memakai perekam bawaan browser (kurang akurat)…');
+    const r = await processVideoRecorder(it, S, ac);
+    if (r && !r.skip) r.info = 'perekam bawaan browser';
+    return r;
+  }
+}
+
+/* ---------- Video: perekam bawaan (cadangan) ---------- */
 function pickMimes() {
   const ok = l => l.filter(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
   const specific = ok(['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus']);
@@ -583,7 +784,7 @@ function measureDuration(blob) {
     v.src = u;
   });
 }
-async function processVideo(it, S, ac) {
+async function processVideoRecorder(it, S, ac) {
   if (it.file.size <= S.target) return { skip: true };
   if (!window.MediaRecorder || !HTMLCanvasElement.prototype.captureStream) throw new Error('Browser ini belum mendukung kompres video. Pakai Chrome, Edge, atau Firefox versi terbaru.');
   const mimes = pickMimes();
@@ -697,4 +898,5 @@ updateControls('img'); updateControls('vid');
 })();
 </script>
 
-</body></html>
+</body>
+</html>
